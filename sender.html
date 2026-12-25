@@ -17,18 +17,16 @@
       overflow: hidden;
     }
 
-    /* 上半部：預覽窗與控制區 */
     .top-panel {
       display: flex;
       gap: 10px;
       padding: 10px;
       background-color: #1e293b;
       border-bottom: 1px solid #334155;
-      height: 42%;
-      min-height: 220px;
+      height: 44%;
+      min-height: 235px;
     }
 
-    /* 佔約四分之一大小的顯示窗 */
     .preview-box {
       width: 48%;
       height: 100%;
@@ -48,14 +46,13 @@
       position: absolute;
       top: 6px;
       left: 6px;
-      background: rgba(15, 23, 42, 0.75);
+      background: rgba(15, 23, 42, 0.78);
       color: #e2e8f0;
       font-size: 11px;
       padding: 2px 6px;
       border-radius: 4px;
     }
 
-    /* 控制按鈕與房號區 */
     .controls {
       flex: 1;
       display: flex;
@@ -83,32 +80,33 @@
       border: none;
       color: #38bdf8;
       font-weight: bold;
-      font-size: 15px;
-      letter-spacing: 1px;
+      font-size: 18px;
+      letter-spacing: 2px;
       outline: none;
     }
     .status {
       font-size: 12px;
       color: #fbbf24;
       font-weight: 600;
+      margin-top: 3px;
     }
     .status.connected { color: #4ade80; }
 
     button {
       border: none;
       border-radius: 8px;
-      padding: 10px 8px;
+      padding: 9px 8px;
       font-size: 13px;
       font-weight: 600;
       cursor: pointer;
       color: #fff;
-      transition: opacity 0.2s;
     }
     button:active { opacity: 0.75; }
     .btn-primary { background: #0284c7; }
     .btn-camera { background: #475569; }
     .btn-mic { background: #16a34a; }
     .btn-mic.muted { background: #dc2626; }
+    .btn-disconnect { background: #b91c1c; }
     .btn-copy {
       background: #334155;
       padding: 4px 8px;
@@ -116,7 +114,6 @@
       flex-shrink: 0;
     }
 
-    /* 下半部：文字對話聊天室 */
     .chat-panel {
       flex: 1;
       display: flex;
@@ -209,7 +206,6 @@
 </head>
 <body>
 
-  <!-- 上半部 -->
   <div class="top-panel">
     <div class="preview-box">
       <video id="localVideo" autoplay playsinline muted></video>
@@ -218,21 +214,21 @@
 
     <div class="controls">
       <div class="room-box">
-        <div class="room-label">連線代碼 (可修改後按重連)</div>
+        <div class="room-label">連線代碼（6 位數字）</div>
         <div class="room-id-row">
-          <input type="text" id="roomIdInput" class="room-id-input" />
+          <input type="text" id="roomIdInput" class="room-id-input" inputmode="numeric" maxlength="6" />
           <button class="btn-copy" onclick="copyRoomId()">複製</button>
         </div>
-        <div class="status" id="connStatus">等待連線初始化...</div>
+        <div class="status" id="connStatus">等待初始化...</div>
       </div>
 
-      <button class="btn-camera" id="switchCamBtn" onclick="switchCamera()">切換前／後鏡頭</button>
+      <button class="btn-camera" onclick="switchCamera()">切換前／後鏡頭</button>
       <button class="btn-mic" id="micBtn" onclick="toggleMic()">麥克風：開啟中</button>
-      <button class="btn-primary" onclick="restartPeer()">重新建立連線代碼</button>
+      <button class="btn-primary" onclick="restartPeer()">重設數字代碼</button>
+      <button class="btn-disconnect" onclick="disconnectSession()">切斷連線</button>
     </div>
   </div>
 
-  <!-- 下半部聊天室 -->
   <div class="chat-panel">
     <div class="chat-header">
       <span>即時對話視窗</span>
@@ -250,12 +246,22 @@
   <footer>製作／版權：臥龍陳世豪</footer>
 
   <script>
+    const PEER_CONFIG = {
+      config: {
+        iceServers: [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun1.l.google.com:19302' }
+        ]
+      }
+    };
+
     let localStream = null;
-    let currentFacingMode = 'environment'; // 'environment' = 後鏡頭, 'user' = 前鏡頭
+    let currentFacingMode = 'environment';
     let isMicEnabled = true;
     let peer = null;
     let activeCall = null;
     let dataConn = null;
+    let isManualDisconnect = false;
 
     const localVideo = document.getElementById('localVideo');
     const cameraLabel = document.getElementById('cameraLabel');
@@ -266,20 +272,16 @@
     const chatMessages = document.getElementById('chatMessages');
     const msgInput = document.getElementById('msgInput');
 
-    // 產生隨機 6 碼代碼
-    function generateRoomId() {
-      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-      let id = '';
-      for (let i = 0; i < 6; i++) {
-        id += chars.charAt(Math.floor(Math.random() * chars.length));
-      }
-      return id;
+    function generateNumericRoomId() {
+      return String(Math.floor(100000 + Math.random() * 900000));
     }
 
-    // 取得 24 小時制時間
+    function sanitizeDigits(val) {
+      return (val || '').replace(/\D/g, '').slice(0, 6);
+    }
+
     function getNowTime() {
-      const now = new Date();
-      return now.toTimeString().slice(0, 5);
+      return new Date().toTimeString().slice(0, 5);
     }
 
     function addMessage(text, type) {
@@ -296,23 +298,25 @@
       chatMessages.scrollTop = chatMessages.scrollHeight;
     }
 
-    // 啟動相機與麥克風
     async function startMedia(facingMode) {
       if (localStream) {
         localStream.getTracks().forEach(track => track.stop());
       }
       const constraints = {
-        video: { facingMode: { ideal: facingMode } },
+        video: {
+          facingMode: { ideal: facingMode },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 15, max: 24 }
+        },
         audio: true
       };
       try {
         localStream = await navigator.mediaDevices.getUserMedia(constraints);
-        // 同步靜音狀態
-        localStream.getAudioTracks().forEach(t => t.enabled = isMicEnabled);
+        localStream.getAudioTracks().forEach(t => (t.enabled = isMicEnabled));
         localVideo.srcObject = localStream;
         cameraLabel.textContent = facingMode === 'user' ? '前鏡頭' : '後鏡頭';
 
-        // 若已在通話中，即時替換視訊與音訊軌道（不中斷連線）
         if (activeCall && activeCall.peerConnection) {
           const videoTrack = localStream.getVideoTracks()[0];
           const audioTrack = localStream.getAudioTracks()[0];
@@ -327,40 +331,42 @@
       }
     }
 
-    // 切換前／後鏡頭
     async function switchCamera() {
       currentFacingMode = currentFacingMode === 'environment' ? 'user' : 'environment';
       await startMedia(currentFacingMode);
       addMessage(`已切換為${currentFacingMode === 'user' ? '前鏡頭' : '後鏡頭'}`, 'system');
     }
 
-    // 開關麥克風
     function toggleMic() {
       isMicEnabled = !isMicEnabled;
       if (localStream) {
-        localStream.getAudioTracks().forEach(t => t.enabled = isMicEnabled);
+        localStream.getAudioTracks().forEach(t => (t.enabled = isMicEnabled));
       }
       micBtn.textContent = isMicEnabled ? '麥克風：開啟中' : '麥克風：已靜音';
       micBtn.classList.toggle('muted', !isMicEnabled);
     }
 
-    // 初始化 PeerJS
     function initPeer(customId) {
-      if (peer) peer.destroy();
-      const id = (customId || generateRoomId()).trim().toUpperCase();
+      isManualDisconnect = false;
+      if (activeCall) { activeCall.close(); activeCall = null; }
+      if (dataConn) { dataConn.close(); dataConn = null; }
+      if (peer) { peer.destroy(); peer = null; }
+
+      let id = sanitizeDigits(customId);
+      if (id.length !== 6) id = generateNumericRoomId();
       roomIdInput.value = id;
+
       connStatus.textContent = '連線伺服器中...';
       connStatus.classList.remove('connected');
+      peerCount.textContent = '觀看端：未連線';
 
-      peer = new Peer(id);
+      peer = new Peer(id, PEER_CONFIG);
 
       peer.on('open', (assignedId) => {
-        connStatus.textContent = '待命中 (等待觀看端連線)';
-        connStatus.classList.remove('connected');
-        addMessage(`連線代碼已就緒：${assignedId}`, 'system');
+        connStatus.textContent = `待命中（代碼 ${assignedId}）`;
+        addMessage(`數字代碼已就緒：${assignedId}`, 'system');
       });
 
-      // 接收文字 DataChannel 連線
       peer.on('connection', (conn) => {
         dataConn = conn;
         conn.on('open', () => {
@@ -369,48 +375,81 @@
           connStatus.classList.add('connected');
           addMessage('觀看端已進入聊天室。', 'system');
         });
-        conn.on('data', (data) => {
-          addMessage(data, 'other');
+        conn.on('data', (payload) => {
+          if (payload && typeof payload === 'object' && payload.type === 'request_call' && payload.viewerId) {
+            if (!localStream) {
+              addMessage('收到觀看請求，但相機尚未就緒。', 'system');
+              return;
+            }
+            if (activeCall) activeCall.close();
+            activeCall = peer.call(payload.viewerId, localStream);
+            connStatus.textContent = '影像傳輸中...';
+            connStatus.classList.add('connected');
+            activeCall.on('close', () => {
+              activeCall = null;
+              if (!isManualDisconnect) {
+                connStatus.textContent = '影像傳輸已結束';
+                connStatus.classList.remove('connected');
+              }
+            });
+            activeCall.on('error', (err) => {
+              addMessage(`視訊傳輸錯誤：${err.message}`, 'system');
+            });
+            return;
+          }
+          if (payload && typeof payload === 'object' && payload.type === 'disconnect') {
+            handleRemoteDisconnect();
+            return;
+          }
+          if (typeof payload === 'string') {
+            addMessage(payload, 'other');
+          }
         });
         conn.on('close', () => {
-          peerCount.textContent = '觀看端：未連線';
-          connStatus.textContent = '觀看端已斷線';
-          connStatus.classList.remove('connected');
-          addMessage('觀看端已離開。', 'system');
-        });
-      });
-
-      // 接收觀看端發起的視訊請求，並回傳本機影音串流
-      peer.on('call', (call) => {
-        if (!localStream) {
-          addMessage('收到觀看請求，但相機尚未就緒。', 'system');
-          return;
-        }
-        activeCall = call;
-        call.answer(localStream);
-        connStatus.textContent = '影像傳輸中...';
-        connStatus.classList.add('connected');
-        call.on('close', () => {
-          activeCall = null;
-          connStatus.textContent = '影像傳輸已結束';
-          connStatus.classList.remove('connected');
+          handleRemoteDisconnect();
         });
       });
 
       peer.on('error', (err) => {
         connStatus.textContent = `錯誤：${err.type}`;
         connStatus.classList.remove('connected');
-        addMessage(`連線錯誤 (${err.type})，請嘗試更換代碼或重連。`, 'system');
+        addMessage(`連線錯誤 (${err.type})，請按「重設數字代碼」。`, 'system');
       });
     }
 
+    function handleRemoteDisconnect() {
+      if (activeCall) { activeCall.close(); activeCall = null; }
+      dataConn = null;
+      peerCount.textContent = '觀看端：未連線';
+      connStatus.textContent = '觀看端已切斷';
+      connStatus.classList.remove('connected');
+      addMessage('觀看端已切斷連線。', 'system');
+    }
+
+    function disconnectSession() {
+      isManualDisconnect = true;
+      if (dataConn && dataConn.open) {
+        try { dataConn.send({ type: 'disconnect' }); } catch (_) {}
+      }
+      if (activeCall) { activeCall.close(); activeCall = null; }
+      if (dataConn) { dataConn.close(); dataConn = null; }
+      if (peer) { peer.destroy(); peer = null; }
+
+      peerCount.textContent = '觀看端：未連線';
+      connStatus.textContent = '已切斷連線';
+      connStatus.classList.remove('connected');
+      addMessage('你已切斷與觀看端的連線（本機鏡頭仍可按「重設數字代碼」重新開播）。', 'system');
+    }
+
     function restartPeer() {
-      initPeer(roomIdInput.value);
+      initPeer(generateNumericRoomId());
     }
 
     function copyRoomId() {
-      navigator.clipboard.writeText(roomIdInput.value).then(() => {
-        addMessage(`已複製代碼：${roomIdInput.value}`, 'system');
+      const id = sanitizeDigits(roomIdInput.value);
+      roomIdInput.value = id;
+      navigator.clipboard?.writeText(id).then(() => {
+        addMessage(`已複製代碼：${id}`, 'system');
       });
     }
 
@@ -423,14 +462,18 @@
         addMessage(text, 'self');
         msgInput.value = '';
       } else {
-        addMessage('尚未與觀看端建立文字連線。', 'system');
+        addMessage('尚未與觀看端建立連線。', 'system');
       }
     }
 
-    // 頁面啟動
+    roomIdInput.addEventListener('input', () => {
+      roomIdInput.value = sanitizeDigits(roomIdInput.value);
+    });
+
     window.addEventListener('DOMContentLoaded', async () => {
+      roomIdInput.value = generateNumericRoomId();
       await startMedia(currentFacingMode);
-      initPeer();
+      initPeer(roomIdInput.value);
     });
   </script>
 </body>
