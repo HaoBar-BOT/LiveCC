@@ -241,10 +241,6 @@
   <footer>製作／版權：臥龍陳世豪</footer>
 
   <script>
-    const SIGNALING_SERVERS = [
-      null, // PeerJS 預設公共信令伺服器
-      { host: '0.peerjs.com', port: 443, path: '/', secure: true }
-    ];
 
     const PEER_CONFIG = {
       config: {
@@ -263,7 +259,6 @@
     let dataConn = null;
     let connectTimer = null;
     let sessionVersion = 0;
-    let serverIdx = 0;
     let isConnecting = false;
 
     const localVideo = document.getElementById('localVideo');
@@ -304,44 +299,42 @@
     }
 
     async function startMedia(facingMode) {
-      if (localStream) {
-        localStream.getTracks().forEach(track => track.stop());
-      }
-      const constraints = {
-        video: {
-          facingMode: { ideal: facingMode },
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-          frameRate: { ideal: 15, max: 24 }
-        },
-        audio: true
-      };
+      const previous = localStream;
+      let next = null;
       try {
-        localStream = await navigator.mediaDevices.getUserMedia(constraints);
-        localStream.getAudioTracks().forEach(t => (t.enabled = isMicEnabled));
-        localVideo.srcObject = localStream;
-        cameraLabel.textContent = facingMode === 'user' ? '前鏡頭' : '後鏡頭';
-
-        if (activeCall && activeCall.peerConnection) {
-          const videoTrack = localStream.getVideoTracks()[0];
-          const audioTrack = localStream.getAudioTracks()[0];
+        if (!navigator.mediaDevices?.getUserMedia) throw new Error('需要 HTTPS 網址及相機權限');
+        next = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facingMode }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15, max: 24 } },
+          audio: true
+        });
+        next.getAudioTracks().forEach(t => { t.enabled = isMicEnabled; });
+        if (activeCall?.peerConnection) {
           const senders = activeCall.peerConnection.getSenders();
-          const videoSender = senders.find(s => s.track && s.track.kind === 'video');
-          const audioSender = senders.find(s => s.track && s.track.kind === 'audio');
-          if (videoSender && videoTrack) videoSender.replaceTrack(videoTrack);
-          if (audioSender && audioTrack) audioSender.replaceTrack(audioTrack);
+          for (const kind of ['video', 'audio']) {
+            const sender = senders.find(x => x.track?.kind === kind);
+            const track = next.getTracks().find(x => x.kind === kind);
+            if (sender && track) await sender.replaceTrack(track);
+          }
         }
+        localStream = next;
+        localVideo.srcObject = next;
+        cameraLabel.textContent = facingMode === 'user' ? '前鏡頭' : '後鏡頭';
+        if (previous) previous.getTracks().forEach(t => t.stop());
+        return true;
       } catch (err) {
-        connStatus.textContent = `媒體權限錯誤：${err.name || 'Error'}`;
+        if (next) next.getTracks().forEach(t => t.stop());
+        connStatus.textContent = `相機錯誤：${err.name || 'Error'}`;
         connStatus.classList.remove('connected');
-        addMessage(`無法開啟相機或麥克風：${err.message}`, 'system');
+        addMessage(`無法啟動或切換相機：${err.message}`, 'system');
+        return false;
       }
     }
-
     async function switchCamera() {
-      currentFacingMode = currentFacingMode === 'environment' ? 'user' : 'environment';
-      await startMedia(currentFacingMode);
-      addMessage(`已切換為${currentFacingMode === 'user' ? '前鏡頭' : '後鏡頭'}`, 'system');
+      const nextMode = currentFacingMode === 'environment' ? 'user' : 'environment';
+      if (await startMedia(nextMode)) {
+        currentFacingMode = nextMode;
+        addMessage(`已切換為${nextMode === 'user' ? '前鏡頭' : '後鏡頭'}`, 'system');
+      }
     }
 
     function toggleMic() {
@@ -368,10 +361,6 @@
       setIceState('idle');
     }
 
-    function buildPeerOptions() {
-      const server = SIGNALING_SERVERS[serverIdx % SIGNALING_SERVERS.length];
-      return server ? Object.assign({}, server, PEER_CONFIG) : PEER_CONFIG;
-    }
 
     async function connectAndStream() {
       if (isConnecting) return;
@@ -381,9 +370,8 @@
         alert('請輸入接收端提供的 6 位數密碼');
         return;
       }
-      if (!localStream) {
-        await startMedia(currentFacingMode);
-        if (!localStream) return;
+      if (!localStream || !localStream.getVideoTracks().some(t => t.readyState === 'live')) {
+        if (!await startMedia(currentFacingMode)) return;
       }
 
       cleanupConnectionOnly(true);
@@ -393,7 +381,7 @@
       connStatus.classList.remove('connected');
 
       const version = sessionVersion;
-      peer = new Peer(buildPeerOptions());
+      peer = new Peer(PEER_CONFIG);
       const thisPeer = peer;
 
       connectTimer = setTimeout(() => {
@@ -416,9 +404,9 @@
           connectBtn.disabled = false;
           if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
           peerCount.textContent = '接收端：已連線';
-          connStatus.textContent = '影像傳輸中';
-          connStatus.classList.add('connected');
-          addMessage('已連上接收端，正在傳送影像...', 'system');
+          connStatus.textContent = '文字已連線，正在建立影像...';
+          connStatus.classList.remove('connected');
+          addMessage('文字通道已連線，正在建立影像...', 'system');
 
           activeCall = thisPeer.call(targetCode, localStream);
           if (activeCall && activeCall.peerConnection) {
@@ -426,6 +414,13 @@
             setIceState(pc.iceConnectionState || 'checking');
             pc.addEventListener('iceconnectionstatechange', () => {
               setIceState(pc.iceConnectionState);
+              if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+                connStatus.textContent = '影像連線已建立';
+                connStatus.classList.add('connected');
+              } else if (pc.iceConnectionState === 'failed') {
+                connStatus.textContent = '影像連線失敗（ICE failed）';
+                connStatus.classList.remove('connected');
+              }
             });
           }
           activeCall.on('close', () => {
@@ -471,8 +466,7 @@
         if (version !== sessionVersion) return;
         if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
         if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
-          serverIdx = (serverIdx + 1) % SIGNALING_SERVERS.length;
-          addMessage(`信令錯誤 (${err.type})，已切換備援節點，請再試一次。`, 'system');
+          addMessage(`信令錯誤 (${err.type})，請檢查網路後再試一次。`, 'system');
         } else {
           addMessage(`無法連線 (${err.type})：${err.message || '請檢查密碼或網路'}`, 'system');
         }

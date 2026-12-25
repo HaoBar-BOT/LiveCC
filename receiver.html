@@ -290,10 +290,6 @@
   <footer>製作／版權：臥龍陳世豪</footer>
 
   <script>
-    const SIGNALING_SERVERS = [
-      null, // PeerJS 預設公共信令伺服器
-      { host: '0.peerjs.com', port: 443, path: '/', secure: true }
-    ];
 
     const PEER_CONFIG = {
       config: {
@@ -312,7 +308,6 @@
     let currentCode = '';
     let viewerVersion = 0;
     let retryTimer = null;
-    let serverIdx = 0;
     let isInitializing = false;
 
     const remoteVideo = document.getElementById('remoteVideo');
@@ -382,9 +377,6 @@
 
     function clearVideo() {
       if (remoteVideo.srcObject) {
-        try {
-          remoteVideo.srcObject.getTracks().forEach(t => t.stop());
-        } catch (_) {}
         remoteVideo.srcObject = null;
       }
       setIceState('idle');
@@ -402,10 +394,6 @@
       clearVideo();
     }
 
-    function buildPeerOptions() {
-      const server = SIGNALING_SERVERS[serverIdx % SIGNALING_SERVERS.length];
-      return server ? Object.assign({}, server, PEER_CONFIG) : PEER_CONFIG;
-    }
 
     function initViewerPeer(isManualRegen = false) {
       if (isInitializing && !isManualRegen) return;
@@ -415,11 +403,11 @@
       cleanupPeerOnly(isManualRegen);
       currentCode = generateSixDigits();
       viewerCodeEl.textContent = '------';
-      statusPill.textContent = '等待攝影端輸入密碼...';
+      statusPill.textContent = '正在註冊接收端密碼...';
       statusPill.classList.remove('connected');
 
       const version = viewerVersion;
-      peer = new Peer(currentCode, buildPeerOptions());
+      peer = new Peer(currentCode, PEER_CONFIG);
       const thisPeer = peer;
 
       thisPeer.on('open', (id) => {
@@ -503,8 +491,7 @@
           return;
         }
         if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
-          serverIdx = (serverIdx + 1) % SIGNALING_SERVERS.length;
-          addMessage(`信令錯誤 (${err.type})，已切換備援節點，請按「換碼」重試。`, 'system');
+          addMessage(`信令錯誤 (${err.type})，請檢查網路後按「換碼」重試。`, 'system');
         } else {
           addMessage(`連線錯誤 (${err.type})，可按「換碼」重試。`, 'system');
         }
