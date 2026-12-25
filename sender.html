@@ -88,6 +88,11 @@
       margin-top: 4px;
     }
     .status.connected { color: #4ade80; }
+    .ice-meta {
+      font-size: 11px;
+      color: #94a3b8;
+      margin-top: 2px;
+    }
 
     button {
       border: none;
@@ -98,6 +103,7 @@
       cursor: pointer;
       color: #fff;
     }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
     button:active { opacity: 0.75; }
     .btn-primary { background: #0284c7; }
     .btn-camera { background: #475569; }
@@ -208,9 +214,10 @@
         <div class="room-label">輸入接收端 6 位數密碼</div>
         <input type="text" id="targetCodeInput" class="room-id-input" inputmode="numeric" maxlength="6" placeholder="000000" />
         <div class="status" id="connStatus">待命（請輸入密碼）</div>
+        <div class="ice-meta" id="iceMeta">ICE: idle</div>
       </div>
 
-      <button class="btn-primary" onclick="connectAndStream()">連線並傳送</button>
+      <button class="btn-primary" id="connectBtn" onclick="connectAndStream()">連線並傳送</button>
       <button class="btn-camera" onclick="switchCamera()">切換前／後鏡頭</button>
       <button class="btn-mic" id="micBtn" onclick="toggleMic()">麥克風：開啟中</button>
       <button class="btn-disconnect" onclick="disconnectSession(false)">切斷連線</button>
@@ -234,6 +241,11 @@
   <footer>製作／版權：臥龍陳世豪</footer>
 
   <script>
+    const SIGNALING_SERVERS = [
+      null, // PeerJS 預設公共信令伺服器
+      { host: '0.peerjs.com', port: 443, path: '/', secure: true }
+    ];
+
     const PEER_CONFIG = {
       config: {
         iceServers: [
@@ -251,11 +263,15 @@
     let dataConn = null;
     let connectTimer = null;
     let sessionVersion = 0;
+    let serverIdx = 0;
+    let isConnecting = false;
 
     const localVideo = document.getElementById('localVideo');
     const cameraLabel = document.getElementById('cameraLabel');
     const targetCodeInput = document.getElementById('targetCodeInput');
     const connStatus = document.getElementById('connStatus');
+    const iceMeta = document.getElementById('iceMeta');
+    const connectBtn = document.getElementById('connectBtn');
     const micBtn = document.getElementById('micBtn');
     const peerCount = document.getElementById('peerCount');
     const chatMessages = document.getElementById('chatMessages');
@@ -267,6 +283,10 @@
 
     function getNowTime() {
       return new Date().toTimeString().slice(0, 5);
+    }
+
+    function setIceState(state) {
+      iceMeta.textContent = `ICE: ${state}`;
     }
 
     function addMessage(text, type) {
@@ -312,6 +332,8 @@
           if (audioSender && audioTrack) audioSender.replaceTrack(audioTrack);
         }
       } catch (err) {
+        connStatus.textContent = `媒體權限錯誤：${err.name || 'Error'}`;
+        connStatus.classList.remove('connected');
         addMessage(`無法開啟相機或麥克風：${err.message}`, 'system');
       }
     }
@@ -333,17 +355,26 @@
 
     function cleanupConnectionOnly(notifyRemote = false) {
       sessionVersion++;
+      isConnecting = false;
+      connectBtn.disabled = false;
       if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
       if (notifyRemote && dataConn && dataConn.open) {
         try { dataConn.send('__CMD_DISCONNECT__'); } catch (_) {}
       }
-      if (activeCall) { activeCall.close(); activeCall = null; }
-      if (dataConn) { dataConn.close(); dataConn = null; }
-      if (peer) { peer.destroy(); peer = null; }
+      if (activeCall) { try { activeCall.close(); } catch (_) {} activeCall = null; }
+      if (dataConn) { try { dataConn.close(); } catch (_) {} dataConn = null; }
+      if (peer) { try { peer.destroy(); } catch (_) {} peer = null; }
       peerCount.textContent = '接收端：未連線';
+      setIceState('idle');
+    }
+
+    function buildPeerOptions() {
+      const server = SIGNALING_SERVERS[serverIdx % SIGNALING_SERVERS.length];
+      return server ? Object.assign({}, server, PEER_CONFIG) : PEER_CONFIG;
     }
 
     async function connectAndStream() {
+      if (isConnecting) return;
       const targetCode = sanitizeDigits(targetCodeInput.value);
       targetCodeInput.value = targetCode;
       if (targetCode.length !== 6) {
@@ -356,11 +387,13 @@
       }
 
       cleanupConnectionOnly(true);
+      isConnecting = true;
+      connectBtn.disabled = true;
       connStatus.textContent = '連線中...';
       connStatus.classList.remove('connected');
 
       const version = sessionVersion;
-      peer = new Peer(PEER_CONFIG);
+      peer = new Peer(buildPeerOptions());
       const thisPeer = peer;
 
       connectTimer = setTimeout(() => {
@@ -374,10 +407,13 @@
 
       thisPeer.on('open', () => {
         if (version !== sessionVersion) return;
-        dataConn = thisPeer.connect(targetCode, { serialization: 'raw' });
+        // 改回預設序列化，避免部分裝置在 raw 模式下交握卡死
+        dataConn = thisPeer.connect(targetCode);
 
         dataConn.on('open', () => {
           if (version !== sessionVersion) return;
+          isConnecting = false;
+          connectBtn.disabled = false;
           if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
           peerCount.textContent = '接收端：已連線';
           connStatus.textContent = '影像傳輸中';
@@ -385,6 +421,13 @@
           addMessage('已連上接收端，正在傳送影像...', 'system');
 
           activeCall = thisPeer.call(targetCode, localStream);
+          if (activeCall && activeCall.peerConnection) {
+            const pc = activeCall.peerConnection;
+            setIceState(pc.iceConnectionState || 'checking');
+            pc.addEventListener('iceconnectionstatechange', () => {
+              setIceState(pc.iceConnectionState);
+            });
+          }
           activeCall.on('close', () => {
             activeCall = null;
             addMessage('影像通話已結束。', 'system');
@@ -423,12 +466,18 @@
       thisPeer.on('disconnected', () => {
         if (version === sessionVersion) connStatus.textContent = '訊號伺服器已斷線';
       });
+
       thisPeer.on('error', (err) => {
         if (version !== sessionVersion) return;
         if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+        if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
+          serverIdx = (serverIdx + 1) % SIGNALING_SERVERS.length;
+          addMessage(`信令錯誤 (${err.type})，已切換備援節點，請再試一次。`, 'system');
+        } else {
+          addMessage(`無法連線 (${err.type})：${err.message || '請檢查密碼或網路'}`, 'system');
+        }
         connStatus.textContent = `錯誤：${err.type}`;
         connStatus.classList.remove('connected');
-        addMessage(`無法連線 (${err.type})：${err.message || '請檢查密碼或網路'}`, 'system');
         cleanupConnectionOnly(false);
       });
     }
@@ -457,6 +506,14 @@
 
     targetCodeInput.addEventListener('input', () => {
       targetCodeInput.value = sanitizeDigits(targetCodeInput.value);
+    });
+    targetCodeInput.addEventListener('paste', (e) => {
+      const pasted = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+      const cleaned = sanitizeDigits(pasted);
+      if (cleaned) {
+        e.preventDefault();
+        targetCodeInput.value = cleaned;
+      }
     });
 
     window.addEventListener('DOMContentLoaded', async () => {

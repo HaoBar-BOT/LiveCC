@@ -68,6 +68,7 @@
       cursor: pointer;
       white-space: nowrap;
     }
+    .top-bar button:disabled { opacity: 0.5; cursor: not-allowed; }
     .btn-copy { background: #334155; }
     .btn-regen { background: #0284c7; }
     .btn-disconnect { background: #b91c1c; }
@@ -86,6 +87,18 @@
       z-index: 15;
     }
     .status-pill.connected { color: #4ade80; }
+
+    .ice-pill {
+      position: fixed;
+      top: 66px;
+      right: 12px;
+      background: rgba(15, 23, 42, 0.82);
+      padding: 4px 10px;
+      border-radius: 20px;
+      font-size: 11px;
+      color: #94a3b8;
+      z-index: 15;
+    }
 
     .fab-chat {
       position: fixed;
@@ -247,12 +260,13 @@
       <span class="code-value" id="viewerCode">------</span>
     </div>
     <button class="btn-copy" onclick="copyCode()">複製</button>
-    <button class="btn-regen" onclick="initViewerPeer(true)">換碼</button>
+    <button class="btn-regen" id="regenBtn" onclick="initViewerPeer(true)">換碼</button>
     <button class="btn-disconnect" onclick="disconnectSession(false)">切斷</button>
     <button class="btn-audio" id="audioBtn" onclick="toggleAudio()">聲音：關</button>
   </div>
 
   <div class="status-pill" id="statusPill">產生密碼中...</div>
+  <div class="ice-pill" id="icePill">ICE: idle</div>
 
   <div class="floating-chat" id="floatingChat">
     <div class="chat-header">
@@ -276,6 +290,11 @@
   <footer>製作／版權：臥龍陳世豪</footer>
 
   <script>
+    const SIGNALING_SERVERS = [
+      null, // PeerJS 預設公共信令伺服器
+      { host: '0.peerjs.com', port: 443, path: '/', secure: true }
+    ];
+
     const PEER_CONFIG = {
       config: {
         iceServers: [
@@ -293,11 +312,15 @@
     let currentCode = '';
     let viewerVersion = 0;
     let retryTimer = null;
+    let serverIdx = 0;
+    let isInitializing = false;
 
     const remoteVideo = document.getElementById('remoteVideo');
     const viewerCodeEl = document.getElementById('viewerCode');
+    const regenBtn = document.getElementById('regenBtn');
     const audioBtn = document.getElementById('audioBtn');
     const statusPill = document.getElementById('statusPill');
+    const icePill = document.getElementById('icePill');
     const floatingChat = document.getElementById('floatingChat');
     const unreadBadge = document.getElementById('unreadBadge');
     const chatMessages = document.getElementById('chatMessages');
@@ -309,6 +332,10 @@
 
     function getNowTime() {
       return new Date().toTimeString().slice(0, 5);
+    }
+
+    function setIceState(state) {
+      icePill.textContent = `ICE: ${state}`;
     }
 
     function addMessage(text, type) {
@@ -355,24 +382,36 @@
 
     function clearVideo() {
       if (remoteVideo.srcObject) {
-        
+        try {
+          remoteVideo.srcObject.getTracks().forEach(t => t.stop());
+        } catch (_) {}
         remoteVideo.srcObject = null;
       }
+      setIceState('idle');
     }
 
     function cleanupPeerOnly(notifyRemote = false) {
       viewerVersion++;
-      if (retryTimer) clearTimeout(retryTimer);
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
       if (notifyRemote && dataConn && dataConn.open) {
         try { dataConn.send('__CMD_DISCONNECT__'); } catch (_) {}
       }
-      if (incomingCall) { incomingCall.close(); incomingCall = null; }
-      if (dataConn) { dataConn.close(); dataConn = null; }
-      if (peer) { peer.destroy(); peer = null; }
+      if (incomingCall) { try { incomingCall.close(); } catch (_) {} incomingCall = null; }
+      if (dataConn) { try { dataConn.close(); } catch (_) {} dataConn = null; }
+      if (peer) { try { peer.destroy(); } catch (_) {} peer = null; }
       clearVideo();
     }
 
+    function buildPeerOptions() {
+      const server = SIGNALING_SERVERS[serverIdx % SIGNALING_SERVERS.length];
+      return server ? Object.assign({}, server, PEER_CONFIG) : PEER_CONFIG;
+    }
+
     function initViewerPeer(isManualRegen = false) {
+      if (isInitializing && !isManualRegen) return;
+      isInitializing = true;
+      regenBtn.disabled = true;
+
       cleanupPeerOnly(isManualRegen);
       currentCode = generateSixDigits();
       viewerCodeEl.textContent = '------';
@@ -380,11 +419,13 @@
       statusPill.classList.remove('connected');
 
       const version = viewerVersion;
-      peer = new Peer(currentCode, PEER_CONFIG);
+      peer = new Peer(currentCode, buildPeerOptions());
       const thisPeer = peer;
 
       thisPeer.on('open', (id) => {
         if (version !== viewerVersion) return;
+        isInitializing = false;
+        regenBtn.disabled = false;
         currentCode = id;
         viewerCodeEl.textContent = id;
         addMessage(`已產生密碼 ${id}，等待攝影端連線。`, 'system');
@@ -419,6 +460,13 @@
       thisPeer.on('call', (call) => {
         if (version !== viewerVersion) { call.close(); return; }
         incomingCall = call;
+        if (call.peerConnection) {
+          const pc = call.peerConnection;
+          setIceState(pc.iceConnectionState || 'checking');
+          pc.addEventListener('iceconnectionstatechange', () => {
+            setIceState(pc.iceConnectionState);
+          });
+        }
         call.answer();
         call.on('stream', (remoteStream) => {
           remoteVideo.srcObject = remoteStream;
@@ -438,22 +486,36 @@
       });
 
       thisPeer.on('disconnected', () => {
-        if (version === viewerVersion) statusPill.textContent = '訊號伺服器已斷線，請按換碼';
+        if (version === viewerVersion) {
+          isInitializing = false;
+          regenBtn.disabled = false;
+          statusPill.textContent = '訊號伺服器已斷線，請按換碼';
+        }
       });
+
       thisPeer.on('error', (err) => {
         if (version !== viewerVersion) return;
+        isInitializing = false;
+        regenBtn.disabled = false;
         if (err.type === 'unavailable-id') {
           addMessage('密碼碰撞，自動重新產生中...', 'system');
           retryTimer = setTimeout(() => { if (version === viewerVersion) initViewerPeer(false); }, 500);
           return;
         }
+        if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
+          serverIdx = (serverIdx + 1) % SIGNALING_SERVERS.length;
+          addMessage(`信令錯誤 (${err.type})，已切換備援節點，請按「換碼」重試。`, 'system');
+        } else {
+          addMessage(`連線錯誤 (${err.type})，可按「換碼」重試。`, 'system');
+        }
         statusPill.textContent = `錯誤：${err.type}`;
         statusPill.classList.remove('connected');
-        addMessage(`連線錯誤 (${err.type})，可按「換碼」重試。`, 'system');
       });
     }
 
     function disconnectSession(silent = false) {
+      isInitializing = false;
+      regenBtn.disabled = false;
       cleanupPeerOnly(!silent);
       statusPill.textContent = '已切斷連線';
       statusPill.classList.remove('connected');
