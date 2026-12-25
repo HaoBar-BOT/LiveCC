@@ -291,6 +291,8 @@
     let isChatOpen = false;
     let unreadCount = 0;
     let currentCode = '';
+    let viewerVersion = 0;
+    let retryTimer = null;
 
     const remoteVideo = document.getElementById('remoteVideo');
     const viewerCodeEl = document.getElementById('viewerCode');
@@ -353,12 +355,14 @@
 
     function clearVideo() {
       if (remoteVideo.srcObject) {
-        remoteVideo.srcObject.getTracks().forEach(t => t.stop());
+        
         remoteVideo.srcObject = null;
       }
     }
 
     function cleanupPeerOnly(notifyRemote = false) {
+      viewerVersion++;
+      if (retryTimer) clearTimeout(retryTimer);
       if (notifyRemote && dataConn && dataConn.open) {
         try { dataConn.send('__CMD_DISCONNECT__'); } catch (_) {}
       }
@@ -371,19 +375,23 @@
     function initViewerPeer(isManualRegen = false) {
       cleanupPeerOnly(isManualRegen);
       currentCode = generateSixDigits();
-      viewerCodeEl.textContent = currentCode;
+      viewerCodeEl.textContent = '------';
       statusPill.textContent = '等待攝影端輸入密碼...';
       statusPill.classList.remove('connected');
 
+      const version = viewerVersion;
       peer = new Peer(currentCode, PEER_CONFIG);
+      const thisPeer = peer;
 
-      peer.on('open', (id) => {
+      thisPeer.on('open', (id) => {
+        if (version !== viewerVersion) return;
         currentCode = id;
         viewerCodeEl.textContent = id;
         addMessage(`已產生密碼 ${id}，等待攝影端連線。`, 'system');
       });
 
-      peer.on('connection', (conn) => {
+      thisPeer.on('connection', (conn) => {
+        if (version !== viewerVersion) { conn.close(); return; }
         dataConn = conn;
         conn.on('open', () => {
           statusPill.textContent = '攝影端已連線，等待影像...';
@@ -408,7 +416,8 @@
         });
       });
 
-      peer.on('call', (call) => {
+      thisPeer.on('call', (call) => {
+        if (version !== viewerVersion) { call.close(); return; }
         incomingCall = call;
         call.answer();
         call.on('stream', (remoteStream) => {
@@ -428,10 +437,14 @@
         });
       });
 
-      peer.on('error', (err) => {
+      thisPeer.on('disconnected', () => {
+        if (version === viewerVersion) statusPill.textContent = '訊號伺服器已斷線，請按換碼';
+      });
+      thisPeer.on('error', (err) => {
+        if (version !== viewerVersion) return;
         if (err.type === 'unavailable-id') {
           addMessage('密碼碰撞，自動重新產生中...', 'system');
-          setTimeout(() => initViewerPeer(false), 300);
+          retryTimer = setTimeout(() => { if (version === viewerVersion) initViewerPeer(false); }, 500);
           return;
         }
         statusPill.textContent = `錯誤：${err.type}`;

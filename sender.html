@@ -250,6 +250,7 @@
     let activeCall = null;
     let dataConn = null;
     let connectTimer = null;
+    let sessionVersion = 0;
 
     const localVideo = document.getElementById('localVideo');
     const cameraLabel = document.getElementById('cameraLabel');
@@ -331,6 +332,7 @@
     }
 
     function cleanupConnectionOnly(notifyRemote = false) {
+      sessionVersion++;
       if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
       if (notifyRemote && dataConn && dataConn.open) {
         try { dataConn.send('__CMD_DISCONNECT__'); } catch (_) {}
@@ -357,26 +359,32 @@
       connStatus.textContent = '連線中...';
       connStatus.classList.remove('connected');
 
+      const version = sessionVersion;
       peer = new Peer(PEER_CONFIG);
+      const thisPeer = peer;
 
       connectTimer = setTimeout(() => {
+        if (version !== sessionVersion) return;
         if (!dataConn || !dataConn.open) {
+          cleanupConnectionOnly(false);
           connStatus.textContent = '連線逾時，請確認密碼或重試';
-          addMessage('8 秒內未連上接收端，請確認密碼是否正確或重新按「連線並傳送」。', 'system');
+          addMessage('15 秒內未連上接收端，請確認密碼是否正確或重新按「連線並傳送」。', 'system');
         }
-      }, 8000);
+      }, 15000);
 
-      peer.on('open', () => {
-        dataConn = peer.connect(targetCode, { serialization: 'raw' });
+      thisPeer.on('open', () => {
+        if (version !== sessionVersion) return;
+        dataConn = thisPeer.connect(targetCode, { serialization: 'raw' });
 
         dataConn.on('open', () => {
+          if (version !== sessionVersion) return;
           if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
           peerCount.textContent = '接收端：已連線';
           connStatus.textContent = '影像傳輸中';
           connStatus.classList.add('connected');
           addMessage('已連上接收端，正在傳送影像...', 'system');
 
-          activeCall = peer.call(targetCode, localStream);
+          activeCall = thisPeer.call(targetCode, localStream);
           activeCall.on('close', () => {
             activeCall = null;
             addMessage('影像通話已結束。', 'system');
@@ -400,6 +408,9 @@
         });
 
         dataConn.on('close', () => {
+          if (version !== sessionVersion) return;
+          connStatus.textContent = '通道已中斷';
+          connStatus.classList.remove('connected');
           peerCount.textContent = '接收端：未連線';
           addMessage('對話通道已關閉。', 'system');
         });
@@ -409,11 +420,16 @@
         });
       });
 
-      peer.on('error', (err) => {
+      thisPeer.on('disconnected', () => {
+        if (version === sessionVersion) connStatus.textContent = '訊號伺服器已斷線';
+      });
+      thisPeer.on('error', (err) => {
+        if (version !== sessionVersion) return;
         if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
         connStatus.textContent = `錯誤：${err.type}`;
         connStatus.classList.remove('connected');
-        addMessage(`無法連線 (${err.type})，請確認接收端密碼是否有效。`, 'system');
+        addMessage(`無法連線 (${err.type})：${err.message || '請檢查密碼或網路'}`, 'system');
+        cleanupConnectionOnly(false);
       });
     }
 
